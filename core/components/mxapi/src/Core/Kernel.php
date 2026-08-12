@@ -97,18 +97,7 @@ class Kernel
         $this->addMiddleware(new RateLimitMiddleware());
         $this->addMiddleware(new IdempotencyMiddleware());
 
-        foreach ($this->config->getList('middleware') as $class) {
-            if (!class_exists($class)) {
-                $this->platform->log('warning', 'Промежуточный обработчик не найден: ' . $class);
-                continue;
-            }
-            $instance = new $class();
-            if ($instance instanceof MiddlewareInterface) {
-                $this->addMiddleware($instance);
-            } else {
-                $this->platform->log('warning', 'Класс не реализует MiddlewareInterface: ' . $class);
-            }
-        }
+        $this->collectMiddleware();
 
         foreach ($this->collectProviderClasses() as $class) {
             $this->registerProvider($class);
@@ -375,6 +364,74 @@ class Kernel
         ]);
 
         return $response;
+    }
+
+    /**
+     * Промежуточные обработчики: из настройки middleware и с события
+     * mxApiOnRegisterMiddleware.
+     *
+     * Событие нужно затем же, зачем mxApiOnRegisterEndpoints: пакет должен
+     * уметь принести свой обработчик сам. Иначе установка пакета с подписью
+     * запросов или своим лимитом требует от владельца сайта руками дописать
+     * класс в core/config/mxapi.php — про это забывают, и пакет молча работает
+     * наполовину.
+     *
+     * @return void
+     */
+    private function collectMiddleware()
+    {
+        $classes = $this->config->getList('middleware');
+
+        // Обработчик события возвращает имя класса, готовый объект или список
+        // того и другого — как и в mxApiOnRegisterEndpoints.
+        $results = $this->platform->invokeEvent('mxApiOnRegisterMiddleware', []);
+        foreach ($results as $result) {
+            foreach (is_array($result) ? $result : [$result] as $item) {
+                if ($item instanceof MiddlewareInterface) {
+                    $this->addMiddleware($item);
+                    continue;
+                }
+                if (is_string($item) && trim($item) !== '') {
+                    $classes[] = trim($item);
+                }
+            }
+        }
+
+        foreach (array_values(array_unique($classes)) as $class) {
+            $this->registerMiddleware($class);
+        }
+    }
+
+    /**
+     * @param string $class
+     * @return void
+     */
+    private function registerMiddleware($class)
+    {
+        if (!class_exists($class)) {
+            $this->platform->log('warning', 'Промежуточный обработчик не найден: ' . $class);
+
+            return;
+        }
+
+        try {
+            $instance = new $class();
+        } catch (\Throwable $exception) {
+            // Сломанный сторонний обработчик не должен ронять весь API — как и
+            // сломанный провайдер. Ошибка типов в конструкторе это \Error,
+            // поэтому \Exception мало.
+            $this->platform->log('error', 'Промежуточный обработчик ' . $class . ' не создан: ' . $exception->getMessage());
+
+            return;
+        }
+
+        if (!$instance instanceof MiddlewareInterface) {
+            $this->platform->log('warning', 'Класс не реализует MiddlewareInterface: ' . $class);
+
+            return;
+        }
+
+        $this->addMiddleware($instance);
     }
 
     /**

@@ -43,6 +43,30 @@ class ProviderTest extends TestCase
         $this->assertNotNull($kernel->getRegistry()->get('demo.orders.list'));
     }
 
+    /**
+     * Пакет приносит провайдер сам, плагином на событии — владельцу сайта не
+     * нужно дописывать класс в core/config/mxapi.php.
+     */
+    public function testProviderFromEventRegistersEndpoints()
+    {
+        $this->platform->eventResults['mxApiOnRegisterEndpoints'] = [DemoProvider::class];
+        $kernel = $this->boot([]);
+
+        $this->assertNotNull($kernel->getRegistry()->get('demo.orders.list'));
+    }
+
+    /**
+     * Обработчик события вправе вернуть готовый объект: провайдеру бывает нужен
+     * конструктор с зависимостями, и имени класса тогда мало.
+     */
+    public function testProviderInstanceFromEventRegistersEndpoints()
+    {
+        $this->platform->eventResults['mxApiOnRegisterEndpoints'] = [[new DemoProvider()]];
+        $kernel = $this->boot([]);
+
+        $this->assertNotNull($kernel->getRegistry()->get('demo.orders.list'));
+    }
+
     public function testUnavailableProviderRegistersNothing()
     {
         DemoProvider::$available = false;

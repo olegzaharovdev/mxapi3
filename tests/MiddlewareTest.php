@@ -9,6 +9,7 @@ use MxApi\Core\Http\Request;
 use MxApi\Core\Http\Response;
 use MxApi\Core\Kernel;
 use MxApi\Core\Maintenance\MaintenanceService;
+use MxApi\Core\Middleware\MiddlewareInterface;
 use MxApi\Core\Platform\PlatformUser;
 use MxApi\Endpoint\Auth\TokenEndpoint;
 use MxApi\Tests\Fake\FakePlatform;
@@ -119,6 +120,58 @@ class MiddlewareTest extends TestCase
         $this->assertSame(2, $second->getPayload()['data']['calls']);
     }
 
+    /**
+     * Пакет приносит свой обработчик сам, плагином на событии: иначе установка
+     * пакета требует руками дописать класс в конфиг, про это забывают, и пакет
+     * молча работает наполовину.
+     */
+    public function testMiddlewareFromEventIsApplied()
+    {
+        StampMiddleware::$calls = 0;
+        $this->platform->eventResults['mxApiOnRegisterMiddleware'] = [StampMiddleware::class];
+
+        $kernel = $this->boot([]);
+        $token = $this->issueToken($kernel);
+
+        // Выдача токена — тоже запрос, и она уже прошла через цепочку; считаем
+        // только целевой вызов.
+        StampMiddleware::$calls = 0;
+        $response = $this->call($kernel, $token);
+
+        $this->assertSame('yes', $response->getHeaders()['X-Stamped']);
+        $this->assertSame(1, StampMiddleware::$calls);
+    }
+
+    public function testMiddlewareInstanceFromEventIsApplied()
+    {
+        StampMiddleware::$calls = 0;
+        $this->platform->eventResults['mxApiOnRegisterMiddleware'] = [[new StampMiddleware()]];
+
+        $kernel = $this->boot([]);
+        $response = $this->call($kernel, $this->issueToken($kernel));
+
+        $this->assertSame('yes', $response->getHeaders()['X-Stamped']);
+    }
+
+    /**
+     * Один сломанный сторонний обработчик не должен ронять весь API — как и
+     * сломанный провайдер.
+     */
+    public function testBrokenMiddlewareFromEventDoesNotBreakApi()
+    {
+        $this->platform->eventResults['mxApiOnRegisterMiddleware'] = [
+            FatalMiddleware::class,
+            'No\\Such\\Middleware',
+            StampMiddleware::class,
+        ];
+
+        $kernel = $this->boot([]);
+        $response = $this->call($kernel, $this->issueToken($kernel));
+
+        $this->assertSame(200, $response->getStatus());
+        $this->assertSame('yes', $response->getHeaders()['X-Stamped'], 'Рабочий обработчик должен подключиться');
+    }
+
     public function testMaintenanceRunsOncePerInterval()
     {
         $service = new MaintenanceService($this->platform, new Config(['log_lifetime' => 100]));
@@ -207,5 +260,41 @@ class CounterEndpoint extends AbstractEndpoint
     public function handle(Request $request, EndpointContext $context)
     {
         return Response::success(['calls' => ++self::$calls]);
+    }
+}
+
+/**
+ * Сторонний обработчик, помечающий ответ: по заголовку видно, что цепочка его
+ * действительно прогнала.
+ */
+class StampMiddleware implements MiddlewareInterface
+{
+    /** @var int */
+    public static $calls = 0;
+
+    public function process(Request $request, EndpointContext $context, callable $next)
+    {
+        self::$calls++;
+
+        return $next($request)->withHeader('X-Stamped', 'yes');
+    }
+}
+
+/**
+ * Обработчик, падающий ошибкой типов в конструкторе: это \Error, а не
+ * \Exception, и без catch (\Throwable) он уронил бы весь API.
+ */
+class FatalMiddleware implements MiddlewareInterface
+{
+    public function __construct()
+    {
+        /** @var int $broken */
+        $broken = new \stdClass();
+        strlen($broken);
+    }
+
+    public function process(Request $request, EndpointContext $context, callable $next)
+    {
+        return $next($request);
     }
 }
