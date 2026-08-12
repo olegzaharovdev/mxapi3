@@ -172,6 +172,10 @@ class Kernel
                 'status' => $response->getStatus(),
             ]);
 
+            // До журнала: в аудите должен стоять статус, который реально ушёл
+            // клиенту, а не 200, вместо которого он получил 304.
+            $response = $this->applyConditionalGet($request, $response);
+
             $this->logCall($request, $metadata, $auth, $response->getStatus(), '', $startedAt, $contextKey, $response);
             $this->runMaintenance();
 
@@ -292,6 +296,83 @@ class Kernel
         }
 
         return $next($request);
+    }
+
+    /**
+     * Условный GET: эндпоинт выставил ETag, клиент прислал тот же в
+     * If-None-Match — тело не отдаём, отвечаем 304.
+     *
+     * Нужно для инкрементальной выгрузки: интеграция опрашивает большой
+     * справочник по расписанию и без 304 каждый раз тянет мегабайты ради
+     * ответа «ничего не изменилось». Считать версию данных умеет только сам
+     * эндпоинт, поэтому ядро ETag не выдумывает — лишь уважает выставленный.
+     *
+     * @param Request $request
+     * @param Response $response
+     * @return Response
+     */
+    private function applyConditionalGet(Request $request, Response $response)
+    {
+        if ($response->getStatus() !== 200) {
+            return $response;
+        }
+
+        $method = $request->getMethod();
+        if ($method !== 'GET' && $method !== 'HEAD') {
+            return $response;
+        }
+
+        $etag = '';
+        foreach ($response->getHeaders() as $name => $value) {
+            if (strcasecmp($name, 'ETag') === 0) {
+                $etag = (string)$value;
+                break;
+            }
+        }
+
+        if ($etag === '' || !$this->matchesEtag($request->getHeader('if-none-match'), $etag)) {
+            return $response;
+        }
+
+        return Response::notModified($etag);
+    }
+
+    /**
+     * Сравнение по RFC 9110 §8.8.3.2: для условного GET сравнение слабое, то
+     * есть W/"x" и "x" совпадают.
+     *
+     * @param string $header Значение If-None-Match: список тегов или *.
+     * @param string $etag
+     * @return bool
+     */
+    private function matchesEtag($header, $etag)
+    {
+        $header = trim((string)$header);
+        if ($header === '') {
+            return false;
+        }
+
+        if ($header === '*') {
+            return true;
+        }
+
+        $normalize = function ($value) {
+            $value = trim($value);
+            if (stripos($value, 'W/') === 0) {
+                $value = trim(substr($value, 2));
+            }
+
+            return $value;
+        };
+
+        $target = $normalize($etag);
+        foreach (explode(',', $header) as $candidate) {
+            if ($normalize($candidate) === $target) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
